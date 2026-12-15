@@ -36,7 +36,7 @@ MCowBQYDK2VwAyEA5JefAv0bOjkkkh0bAL1zjKYablCnBKH6jf9J0tCRV34=
 ROBOLOG_SSH_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEz3877iMyaEEQp3sxma5BIQWQi6Vq+pgf2yM8y3z/nf robolog-afs'
 WORK=/tmp/afs-install
 NETSTAGE=/var/lib/afs-net-switch
-TOTAL=9
+TOTAL=10
 
 CHECK=0; DEB=""; SIG=""; SSH_LOCK=1
 while [ $# -gt 0 ]; do
@@ -65,6 +65,63 @@ installed_version() {
 }
 
 online() { curl -fsS -m 8 -o /dev/null https://api.github.com/ 2>/dev/null; }
+
+# Packages the controller needs beyond the base system: BlueZ for the Bluetooth
+# LE configuration link, NetworkManager for the WiFi hand-over. They are only
+# "Recommends" on the package, so an offline "dpkg -i" install can leave them
+# out — then the unit runs but never advertises over Bluetooth, and the app
+# cannot find it. The step below makes sure they are present.
+SUPPORT_PKGS="bluez network-manager"
+
+have_pkg() { dpkg -s "$1" >/dev/null 2>&1; }
+
+# Names of SUPPORT_PKGS not yet installed (space-separated, may be empty).
+missing_support() {
+    local p out=""
+    for p in $SUPPORT_PKGS; do have_pkg "$p" || out="$out $p"; done
+    echo "${out# }"
+}
+
+# Install the named packages the next time the unit reaches the internet (right
+# after its WiFi is configured), bring Bluetooth up, restart the controller,
+# then remove the one-shot. Used when the PC is offline during the install (the
+# app brought the package over), so no second site visit is needed.
+schedule_support_install() {
+    local pkgs="$*"
+    install -d -m 0755 /usr/local/sbin
+    cat > /usr/local/sbin/afs-ensure-support <<EOF
+#!/bin/bash
+set -u
+export DEBIAN_FRONTEND=noninteractive
+for _ in \$(seq 1 60); do
+    curl -fsS -m 8 -o /dev/null https://api.github.com/ 2>/dev/null && break
+    sleep 10
+done
+apt-get update -q >/dev/null 2>&1
+apt-get install -y -q -o DPkg::Lock::Timeout=180 $pkgs >/var/log/afs-ensure-support.log 2>&1
+rfkill unblock bluetooth 2>/dev/null || true
+systemctl enable --now bluetooth >/dev/null 2>&1 || true
+systemctl restart afs-controller >/dev/null 2>&1 || true
+systemctl disable afs-ensure-support.service >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/afs-ensure-support.service /usr/local/sbin/afs-ensure-support
+EOF
+    chmod 0750 /usr/local/sbin/afs-ensure-support
+    cat > /etc/systemd/system/afs-ensure-support.service <<'EOF'
+[Unit]
+Description=AFS: install Bluetooth/network support packages once online
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/afs-ensure-support
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload 2>/dev/null
+    systemctl enable afs-ensure-support.service >/dev/null 2>&1
+}
 
 # Prints "version file sha256 commit" of the newest release on the channel.
 latest() {
@@ -96,7 +153,9 @@ old_files() {
     # transactions, cloud upload and deploy scripts), old tools.
     find /home /root -maxdepth 2 \( -iname 'afsd*' -o -name vegasim -o -name afs-soak -o -name afs-mock \
         -o -name 'FlowMeterApp*' -o -name runUploadTransactions.sh -o -name uploadTransactions.sh \
-        -o -name update_wifis.sh -o -name 'deploy-flowmeter*' -o -name flowmeter.log -o -name uploadLog.txt \
+        -o -name update_wifis.sh -o -iname 'update-wifi.sh*' -o -name versionfix.sh \
+        -o -iname 'id-wlx*-serial.log' -o -iname 'id-*-serial.log' -o -name flowmeter.service \
+        -o -name 'deploy-flowmeter*' -o -name flowmeter.log -o -name uploadLog.txt \
         -o -name iot-flowmeter.json -o -name transactions -o -name rpiSerialWarmer.py \
         -o -name 'logmein-hamachi*.deb' \) 2>/dev/null
     # Generic names: only the FlowMeterApp copies (they name its server).
@@ -138,6 +197,7 @@ if [ "$CHECK" = 1 ]; then
     info old_cron "$(old_cron_users | list)"
     info hamachi "$(hamachi_present && echo yes || echo no)"
     info wifi_manager "$( [ -n "$(netplan_wifi)" ] && echo netplan || echo NetworkManager)"
+    info support_needed "$(missing_support)"
     if online; then
         info internet yes
         read -r lv _ <<< "$(latest 2>/dev/null || echo unknown)"
@@ -273,7 +333,45 @@ done
 v=$(installed_version)
 info installed "$v"
 
-step 8 "Securing SSH"
+step 8 "Checking Bluetooth and network support"
+# Make sure BlueZ and NetworkManager are installed. They are only Recommends,
+# so an offline dpkg install can miss them; without BlueZ the unit never
+# advertises over Bluetooth and the app cannot discover it. Install them now if
+# the PC is online, otherwise arrange it for the next online boot. This runs
+# the same for the WiFi and the Ethernet install (both use this script).
+miss=$(missing_support)
+if [ -z "$miss" ]; then
+    info support "bluez and network-manager present"
+elif online; then
+    # shellcheck disable=SC2086
+    if apt-get install -y -q -o DPkg::Lock::Timeout=180 $miss > "$WORK/support.log" 2>&1; then
+        info support "installed: $miss"
+    else
+        tail -3 "$WORK/support.log"
+        info support "WARNING could not install: $miss"
+    fi
+    still=$(missing_support)
+    if [ -n "$still" ]; then
+        schedule_support_install "$still"
+        info support "WARNING deferred to the next online boot: $still"
+    fi
+else
+    schedule_support_install "$miss"
+    info support "no internet now: $miss will be installed on the next online boot"
+fi
+# Bring Bluetooth up if BlueZ is present, and check that an adapter exists so
+# the technician learns right away if the mini-PC has no Bluetooth radio.
+if have_pkg bluez; then
+    rfkill unblock bluetooth 2>/dev/null || true
+    systemctl enable --now bluetooth >/dev/null 2>&1 || true
+    if ls /sys/class/bluetooth/hci* >/dev/null 2>&1; then
+        info bluetooth "adapter present"
+    else
+        info bluetooth "WARNING no Bluetooth adapter detected (plug in a USB Bluetooth dongle)"
+    fi
+fi
+
+step 9 "Securing SSH"
 if [ "$SSH_LOCK" = 0 ]; then
     info ssh "unchanged (--no-ssh-lock)"
 elif [ -z "$home" ] || [ ! -d /etc/ssh/sshd_config.d ]; then
@@ -304,7 +402,7 @@ else
     fi
 fi
 
-step 9 "Moving WiFi to NetworkManager"
+step 10 "Moving WiFi to NetworkManager"
 files=$(netplan_wifi)
 if [ -z "$files" ]; then
     info network "WiFi already on NetworkManager"
