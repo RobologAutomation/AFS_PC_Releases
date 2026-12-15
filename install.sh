@@ -344,6 +344,10 @@ miss=$(missing_support)
 if [ -z "$miss" ]; then
     info support "bluez and network-manager present"
 elif online; then
+    # Refresh the package lists first: a mini-PC left idle for a while has a
+    # stale index and asks for a package version the mirror has since replaced
+    # (a 404). A partial failure (e.g. a dead PPA) must not stop the install.
+    apt-get update -q > "$WORK/apt-update.log" 2>&1 || true
     # shellcheck disable=SC2086
     if apt-get install -y -q -o DPkg::Lock::Timeout=180 $miss > "$WORK/support.log" 2>&1; then
         info support "installed: $miss"
