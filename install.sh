@@ -211,6 +211,7 @@ fi
 
 # ------------------------------------------------------------------- install
 [ "$(id -u)" = 0 ] || fail NOT_ROOT "run with sudo"
+reboot_after=0; wifi_switched=0
 
 step 1 "Checking the PC"
 # shellcheck disable=SC1091
@@ -359,11 +360,27 @@ else
     schedule_support_install "$miss"
     info support "no internet now: $miss will be installed on the next online boot"
 fi
-# Bring Bluetooth up if BlueZ is present, and check that an adapter exists so
-# the technician learns right away if the mini-PC has no Bluetooth radio.
+# Confirm what actually ended up installed.
+leftover=$(missing_support)
+[ -z "$leftover" ] && info support "verified installed: bluez and network-manager" \
+                   || info support "still missing (next online boot will add): $leftover"
+# Bring Bluetooth up and make sure the service is really running. If BlueZ is
+# installed but the service is not active, enable then restart it; if it still
+# will not start, a one-time reboot is scheduled at the end to bring it up.
 if have_pkg bluez; then
     rfkill unblock bluetooth 2>/dev/null || true
     systemctl enable --now bluetooth >/dev/null 2>&1 || true
+    sleep 1
+    if ! systemctl is-active --quiet bluetooth; then
+        systemctl restart bluetooth >/dev/null 2>&1 || true
+        sleep 1
+    fi
+    if systemctl is-active --quiet bluetooth; then
+        info bluetooth "service active"
+    else
+        info bluetooth "WARNING service not active after install; will reboot once to bring it up"
+        reboot_after=1
+    fi
     if ls /sys/class/bluetooth/hci* >/dev/null 2>&1; then
         info bluetooth "adapter present"
     else
@@ -476,8 +493,23 @@ SW
     chmod 0700 "$NETSTAGE/switch.sh"
     systemd-run --quiet --unit=afs-wifi-switch --on-active=15 /bin/bash "$NETSTAGE/switch.sh" ||
         fail NETWORK "could not schedule the WiFi switch"
+    wifi_switched=1
     info network "WiFi moves to NetworkManager in 15 s: this connection drops, the PC is back on the same WiFi within about a minute"
 fi
 
 rm -rf "$WORK"
+
+# If Bluetooth could not be brought up and no WiFi hand-over is in progress,
+# reboot once (after the app has read the result) to bring it up cleanly. The
+# WiFi hand-over already drops and restores the link, so we never reboot into it.
+do_reboot=0
+if [ "$reboot_after" = 1 ] && [ "$wifi_switched" = 0 ]; then
+    do_reboot=1
+    info reboot "rebooting in 10 s to finish bringing Bluetooth up"
+elif [ "$reboot_after" = 1 ]; then
+    info reboot "reboot the unit when convenient to finish bringing Bluetooth up"
+fi
+
 echo "RESULT OK $v"
+
+[ "$do_reboot" = 1 ] && systemd-run --quiet --on-active=10 systemctl reboot >/dev/null 2>&1
