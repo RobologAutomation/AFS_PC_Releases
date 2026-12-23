@@ -1,10 +1,10 @@
 {
-  "version": "0.9.12",
+  "version": "0.9.14",
   "channel": "beta",
-  "file": "packages/afs-controller_0.9.12_amd64.deb",
-  "commit": "f47f6171937c187518de1d99e09bc90cd093173e",
-  "sha256": "e949bebfd3fdaca4dd27c3f1e20478fb053f7a436629543d2d05fa1f2b43e9d2",
-  "size": 3100380,
-  "published": "2026-11-24",
-  "notes": "Start-up update test release"
+  "file": "packages/afs-controller_0.9.14_amd64.deb",
+  "commit": "ab8aecf348d265269abefb5341c2c57c7f170d29",
+  "sha256": "0314991effbd6ed5164a92f9934d84001cf455673ce1c2e4f497505b32bd3bf9",
+  "size": 3105176,
+  "published": "2026-12-23",
+  "notes": "The mini-PC restarts once after a successful update"
 }
