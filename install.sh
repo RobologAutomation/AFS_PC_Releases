@@ -19,6 +19,10 @@
 # signature of the AFS release key. Nothing is removed before the new
 # software is downloaded and verified, and everything removed is first put
 # in /var/backups/afs-backup-<date>.tar.gz.
+#
+# Password logins are switched off (Robolog's key only) as the very last thing,
+# and only when every step worked: after a failed or cut-off install the PC
+# still accepts the password, so the install can simply be run again.
 
 set -u
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
@@ -37,6 +41,8 @@ ROBOLOG_SSH_KEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEz3877iMyaEEQp3sxma5BIQWQi
 WORK=/tmp/afs-install
 NETSTAGE=/var/lib/afs-net-switch
 TOTAL=10
+KEYONLY=/etc/ssh/sshd_config.d/01-afs-keyonly.conf
+SSH_LOCKER=/usr/local/sbin/afs-ssh-lock
 
 CHECK=0; DEB=""; SIG=""; SSH_LOCK=1
 while [ $# -gt 0 ]; do
@@ -53,7 +59,11 @@ done
 
 step() { echo "STEP $1/$TOTAL $2"; }
 info() { echo "INFO $1=$2"; }
-fail() { echo "RESULT FAIL $1 ${2:-}"; exit 1; }
+fail() {
+    [ -e "$KEYONLY" ] || info retry "password login is still on: the install can be run again"
+    echo "RESULT FAIL $1 ${2:-}"
+    exit 1
+}
 list() { tr '\n' ' ' | sed 's/ *$//'; }
 
 installed_version() {
@@ -102,6 +112,7 @@ apt-get install -y -q -o DPkg::Lock::Timeout=180 $pkgs >/var/log/afs-ensure-supp
 rfkill unblock bluetooth 2>/dev/null || true
 systemctl enable --now bluetooth >/dev/null 2>&1 || true
 systemctl restart afs-controller >/dev/null 2>&1 || true
+[ -x /usr/local/sbin/afs-ssh-lock ] && /usr/local/sbin/afs-ssh-lock --wait
 systemctl disable afs-ensure-support.service >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/afs-ensure-support.service /usr/local/sbin/afs-ensure-support
 EOF
@@ -121,6 +132,83 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload 2>/dev/null
     systemctl enable afs-ensure-support.service >/dev/null 2>&1
+}
+
+# Writes the program that switches password logins off. It does so only when the
+# install is complete: the service, BlueZ and NetworkManager are there and
+# running. "--why" says what is missing; "--wait" gives a starting PC time.
+write_ssh_locker() {
+    install -d -m 0755 /usr/local/sbin
+    {
+        echo '#!/bin/bash'
+        echo "user='$user'"
+        echo "key='$ROBOLOG_SSH_KEY'"
+        cat <<'EOF'
+missing() {
+    local p out=""
+    [ "$(systemctl is-active afs-controller 2>/dev/null)" = active ] || out="$out, the AFS Controller service is not running"
+    for p in bluez network-manager; do
+        dpkg -s "$p" >/dev/null 2>&1 || out="$out, $p is not installed"
+    done
+    [ "$(systemctl is-active bluetooth 2>/dev/null)" = active ] || out="$out, Bluetooth is not running"
+    echo "${out#, }"
+}
+[ "${1:-}" = --why ] && { missing; exit 0; }
+if [ "${1:-}" = --wait ]; then
+    for _ in $(seq 1 36); do [ -z "$(missing)" ] && break; sleep 5; done
+fi
+[ -z "$(missing)" ] || exit 1
+
+# Robolog's key only (earlier vendor keys are in the backup), then key-only.
+home=$(getent passwd "$user" | cut -d: -f6)
+group=$(id -gn "$user")
+install -d -m 0700 -o "$user" -g "$group" "$home/.ssh"
+printf '%s\n' "$key" > "$home/.ssh/authorized_keys"
+chown "$user:$group" "$home/.ssh/authorized_keys"
+chmod 0600 "$home/.ssh/authorized_keys"
+[ -f /root/.ssh/authorized_keys ] && : > /root/.ssh/authorized_keys
+# sshd keeps the FIRST value of each setting, and the included files are read
+# in name order: "01-" comes before Ubuntu's 50-cloud-init.conf (which often
+# turns passwords on).
+rm -f /etc/ssh/sshd_config.d/60-afs-keyonly.conf
+keyonly=/etc/ssh/sshd_config.d/01-afs-keyonly.conf
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' > "$keyonly"
+if sshd -t 2>/dev/null; then
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    if sshd -T 2>/dev/null | grep -qi '^passwordauthentication no'; then
+        echo "INFO ssh=Robolog key only, password logins off"
+    else
+        echo "INFO ssh=Robolog key set; WARNING: sshd still allows passwords"
+    fi
+else
+    rm -f "$keyonly"
+    echo "INFO ssh=Robolog key set; password logins kept (sshd rejected the change)"
+fi
+systemctl disable afs-ssh-lock.service >/dev/null 2>&1
+rm -f /etc/systemd/system/afs-ssh-lock.service "$0"
+exit 0
+EOF
+    } > "$SSH_LOCKER"
+    chmod 0750 "$SSH_LOCKER"
+}
+
+# The install is not complete yet: look again at every start, and switch
+# password logins off once it is.
+schedule_ssh_lock() {
+    cat > /etc/systemd/system/afs-ssh-lock.service <<EOF
+[Unit]
+Description=AFS: SSH to Robolog's key only, once the install is complete
+After=afs-controller.service bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=-$SSH_LOCKER --wait
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload 2>/dev/null
+    systemctl enable afs-ssh-lock.service >/dev/null 2>&1
 }
 
 # Prints "version file sha256 commit" of the newest release on the channel.
@@ -228,6 +316,9 @@ for c in openssl tar sha256sum systemctl dpkg python3; do
 done
 info os "$PRETTY_NAME"
 info installed "$(installed_version)"
+# Left by an earlier install that was not complete: this one decides anew.
+systemctl disable afs-ssh-lock.service >/dev/null 2>&1
+rm -f /etc/systemd/system/afs-ssh-lock.service "$SSH_LOCKER"
 user="${SUDO_USER:-}"
 home=$(getent passwd "$user" | cut -d: -f6)
 
@@ -308,8 +399,12 @@ systemctl reset-failed 'afsd*' 'flowmeter*' 2>/dev/null
 step 6 "Removing the previous AFS Controller"
 # A fresh start: package, records, settings and logins go (they are in the
 # backup). The network setup stays, so this SSH session keeps working.
+# An earlier install that was cut off can leave dpkg halfway; without this,
+# apt refuses to do anything.
+dpkg --configure -a > "$WORK/configure.log" 2>&1 || true
 if dpkg -s afs-controller >/dev/null 2>&1; then
     apt-get purge -y -q -o DPkg::Lock::Timeout=180 afs-controller > "$WORK/purge.log" 2>&1 ||
+        dpkg --purge --force-remove-reinstreq afs-controller >> "$WORK/purge.log" 2>&1 ||
         { tail -5 "$WORK/purge.log"; fail REMOVE "the installed AFS Controller could not be removed (delivery in progress?)"; }
     info removed "previous AFS Controller"
 fi
@@ -317,7 +412,10 @@ for p in $(own_data); do
     rm -rf --one-file-system "$p"
     info removed "$p"
 done
-rm -f /etc/ssh/sshd_config.d/60-afs-keyonly.conf /etc/ssh/sshd_config.d/01-afs-keyonly.conf
+if [ -e "$KEYONLY" ] || [ -e /etc/ssh/sshd_config.d/60-afs-keyonly.conf ]; then
+    rm -f /etc/ssh/sshd_config.d/60-afs-keyonly.conf "$KEYONLY"
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+fi
 
 step 7 "Installing the software"
 if ! apt-get install -y -q -o DPkg::Lock::Timeout=180 -o Dpkg::Options::=--force-confold \
@@ -392,38 +490,7 @@ if have_pkg bluez; then
     fi
 fi
 
-step 9 "Securing SSH"
-if [ "$SSH_LOCK" = 0 ]; then
-    info ssh "unchanged (--no-ssh-lock)"
-elif [ -z "$home" ] || [ ! -d /etc/ssh/sshd_config.d ]; then
-    info ssh "unchanged (no login user or no sshd_config.d)"
-else
-    # Robolog's key only (earlier vendor keys are in the backup), then key-only.
-    install -d -m 0700 -o "$user" -g "$(id -gn "$user")" "$home/.ssh"
-    printf '%s\n' "$ROBOLOG_SSH_KEY" > "$home/.ssh/authorized_keys"
-    chown "$user:$(id -gn "$user")" "$home/.ssh/authorized_keys"
-    chmod 0600 "$home/.ssh/authorized_keys"
-    [ -f /root/.ssh/authorized_keys ] && : > /root/.ssh/authorized_keys
-    # sshd keeps the FIRST value of each setting, and the included files are
-    # read in name order: "01-" comes before Ubuntu's 50-cloud-init.conf
-    # (which often turns passwords on).
-    rm -f /etc/ssh/sshd_config.d/60-afs-keyonly.conf
-    keyonly=/etc/ssh/sshd_config.d/01-afs-keyonly.conf
-    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' > "$keyonly"
-    if sshd -t 2>/dev/null; then
-        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-        if sshd -T 2>/dev/null | grep -qi '^passwordauthentication no'; then
-            info ssh "Robolog key only, password logins off"
-        else
-            info ssh "Robolog key set; WARNING: sshd still allows passwords"
-        fi
-    else
-        rm -f "$keyonly"
-        info ssh "Robolog key set; password logins kept (sshd rejected the change)"
-    fi
-fi
-
-step 10 "Moving WiFi to NetworkManager"
+step 9 "Moving WiFi to NetworkManager"
 files=$(netplan_wifi)
 if [ -z "$files" ]; then
     info network "WiFi already on NetworkManager"
@@ -499,6 +566,24 @@ SW
         fail NETWORK "could not schedule the WiFi switch"
     wifi_switched=1
     info network "WiFi moves to NetworkManager in 15 s: this connection drops, the PC is back on the same WiFi within about a minute"
+fi
+
+# Last, and only when everything above worked (nothing after this can fail).
+step 10 "Final check and securing SSH"
+[ "$(systemctl is-active afs-controller 2>/dev/null)" = active ] || fail NOT_RUNNING "the service stopped again after the install"
+if [ "$SSH_LOCK" = 0 ]; then
+    info ssh "unchanged (--no-ssh-lock)"
+elif [ -z "$home" ] || [ ! -d /etc/ssh/sshd_config.d ]; then
+    info ssh "unchanged (no login user or no sshd_config.d)"
+else
+    write_ssh_locker
+    why=$("$SSH_LOCKER" --why)
+    if [ -z "$why" ]; then
+        "$SSH_LOCKER" || info ssh "WARNING password login is still on"
+    else
+        schedule_ssh_lock
+        info ssh "password login stays on, the PC can be installed again: $why (switched off by itself once complete)"
+    fi
 fi
 
 rm -rf "$WORK"
